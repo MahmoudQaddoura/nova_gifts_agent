@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+nova.db
+.venv/
+venv/
+*.log
