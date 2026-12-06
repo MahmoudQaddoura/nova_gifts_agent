@@ -9,7 +9,7 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import agent, config, db, flow, meta
+from . import agent, config, db, flow, meta, sanitize
 
 app = FastAPI(title="Nova Gifts")
 app.add_middleware(
@@ -372,6 +372,9 @@ def _process_webhook(payload):
             text = message.get("text")
             if not ig_user_id or not text or message.get("is_echo"):
                 continue
+            text = sanitize.sanitize(text)
+            if sanitize.injection_flagged(text):
+                print(f"[suspicious input] {ig_user_id}: {text[:80]}")
             try:
                 profile = meta.get_profile(ig_user_id)
             except Exception:
@@ -480,6 +483,7 @@ def catalog_create(
         "category": category, "images": images, "variants": variants,
         "customization": customization, "lead_time": lead_time, "stock": stock,
     }
+    fields = {k: sanitize.sanitize(v) for k, v in fields.items()}
     mod = agent.moderate_entry(" ".join(str(v) for v in fields.values()))
     if not mod["ok"]:
         return HTMLResponse(_render_catalog_form(fields, error=mod["reason"]), status_code=400)
@@ -518,6 +522,7 @@ def catalog_update(
         "category": category, "images": images, "variants": variants,
         "customization": customization, "lead_time": lead_time, "stock": stock,
     }
+    fields = {k: sanitize.sanitize(v) for k, v in fields.items()}
     mod = agent.moderate_entry(" ".join(str(v) for v in fields.values()))
     if not mod["ok"]:
         return HTMLResponse(_render_catalog_form({**fields, "id": pid}, error=mod["reason"]), status_code=400)
@@ -557,6 +562,7 @@ def knowledge_create(
     if not _logged_in(request):
         return RedirectResponse("/login", status_code=303)
     fields = {"title": title, "body": body, "tags": tags}
+    fields = {k: sanitize.sanitize(v) for k, v in fields.items()}
     mod = agent.moderate_entry(" ".join(str(v) for v in fields.values()))
     if not mod["ok"]:
         return HTMLResponse(_render_kb_form(fields, error=mod["reason"]), status_code=400)
@@ -585,6 +591,7 @@ def knowledge_update(
     if not _logged_in(request):
         return RedirectResponse("/login", status_code=303)
     fields = {"title": title, "body": body, "tags": tags}
+    fields = {k: sanitize.sanitize(v) for k, v in fields.items()}
     mod = agent.moderate_entry(" ".join(str(v) for v in fields.values()))
     if not mod["ok"]:
         return HTMLResponse(_render_kb_form({**fields, "id": eid}, error=mod["reason"]), status_code=400)

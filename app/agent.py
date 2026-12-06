@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 
+from . import sanitize
+
 
 def _hermes_bin():
     p = shutil.which("hermes")
@@ -96,6 +98,7 @@ _ALLOWED_CATEGORIES = {"wedding_gifts", "wedding_invitations", "baby_gifts"}
 
 def analyze_first_message(text: str) -> dict:
     """Classify the customer's first message: category + quantity."""
+    text = sanitize.sanitize(text)
     fast = _fast_classify(text)
     if fast:
         return fast
@@ -124,6 +127,7 @@ _ALLOWED_INTENTS = {"answer", "offscript", "handoff"}
 
 def analyze_reply(text: str, step: str) -> dict:
     """Judge whether a reply answers the current question or is off-script."""
+    text = sanitize.sanitize(text)
     fast = _fast_reply_intent(text)
     if fast:
         return fast
@@ -177,6 +181,7 @@ def moderate_entry(text: str) -> dict:
     Returns {"ok": bool, "reason": str or None}. Fails open on LLM errors so a
     broken model call never blocks a legitimate save.
     """
+    text = sanitize.sanitize(text)
     junk, reason = _looks_junk(text)
     if junk:
         return {"ok": False, "reason": reason}
@@ -200,6 +205,7 @@ def moderate_entry(text: str) -> dict:
 
 def answer_question(question: str, catalog_hits, policy_hits) -> str:
     """Answer a customer question using only the retrieved catalog/policy data."""
+    question = sanitize.sanitize(question)
     if not catalog_hits and not policy_hits:
         return ""
     catalog_txt = "\n".join(
