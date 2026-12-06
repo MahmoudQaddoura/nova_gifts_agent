@@ -17,6 +17,7 @@ MESSAGES = {
 }
 
 HANDOFF_REPLY = "Thanks, one of us will take it from here."
+SORRY_REPLY = "Ah sorry, we don't really offer that. We stick to wedding gifts, invitations, and baby gifts."
 CLARIFY_REPLY = (
     "What did you have in mind? We mostly do wedding and baby gifts, but tell me "
     "more and we'll see what we can do."
@@ -25,6 +26,10 @@ NEED_COUNTRY_CODE_REPLY = "Can you add the country code please? Like +961 or +97
 FALLBACK_REPLY = "Let me check with the team and get back to you."
 
 HANDOFF_KEYWORDS = ("agent", "human")
+FRUSTRATION_KEYWORDS = (
+    "shut up", "useless", "stupid", "ridiculous", "waste of time", "frustrated",
+    "angry", "this is bad", "terrible", "awful", "horrible", "done with this",
+)
 
 CATEGORY_LABELS = {
     "wedding_gifts": "wedding gifts",
@@ -36,6 +41,11 @@ CATEGORY_LABELS = {
 def _is_handoff(text):
     t = text.lower()
     return any(k in t for k in HANDOFF_KEYWORDS)
+
+
+def _is_frustrated(text):
+    t = text.lower()
+    return any(k in t for k in FRUSTRATION_KEYWORDS)
 
 
 def _has_country_code(phone):
@@ -130,6 +140,10 @@ def handle_incoming(ig_user_id, text, name=None, handle=None):
         db.set_flag(conv["id"], "handoff")
         db.halt_conversation(conv["id"])
         replies = [HANDOFF_REPLY]
+    elif _is_frustrated(text):
+        db.set_flag(conv["id"], "frustrated")
+        db.halt_conversation(conv["id"])
+        replies = [FALLBACK_REPLY]
     elif is_new_conv:
         replies = _handle_first_message(lead, conv, text)
     else:
@@ -165,7 +179,7 @@ def _handle_step(lead, conv, text):
         category = result.get("category")
         if not category:
             db.halt_conversation(conv["id"])
-            return [FALLBACK_REPLY]
+            return [SORRY_REPLY]
         quantity = result.get("quantity")
         return _handle_recognized(lead, conv, category, quantity)
 
