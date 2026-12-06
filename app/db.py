@@ -1,5 +1,6 @@
-"""SQLite storage for leads and conversations."""
+"""SQLite storage for leads, conversations, the product catalog, and the knowledge base."""
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,8 @@ def init_db():
             budget TEXT,
             phone TEXT,
             status TEXT DEFAULT 'New',
+            product TEXT,
+            photo TEXT,
             created_at TEXT,
             updated_at TEXT
         );
@@ -45,9 +48,114 @@ def init_db():
             created_at TEXT,
             updated_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            description TEXT DEFAULT '',
+            price TEXT DEFAULT '',
+            category TEXT DEFAULT '',
+            images TEXT DEFAULT '',
+            variants TEXT DEFAULT '',
+            customization TEXT DEFAULT '',
+            lead_time TEXT DEFAULT '',
+            stock TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS kb_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            body TEXT DEFAULT '',
+            tags TEXT DEFAULT ''
+        );
         CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads(phone);
         """
     )
+    conn.commit()
+    conn.close()
+    _migrate()
+    _seed()
+
+
+def _migrate():
+    """Add columns that older databases might be missing."""
+    conn = get_conn()
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(leads)").fetchall()]
+    if "product" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN product TEXT")
+    if "photo" not in cols:
+        conn.execute("ALTER TABLE leads ADD COLUMN photo TEXT")
+    conn.commit()
+    conn.close()
+
+
+def _seed():
+    """Seed the catalog and knowledge base once, so the agent has real data to sell from."""
+    conn = get_conn()
+    if conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 0:
+        conn.executemany(
+            "INSERT INTO products (name, description, price, category, images, variants, customization, lead_time, stock) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "Wedding Invitation Suite",
+                    "Custom printed invitation sets with envelopes and RSVP cards.",
+                    "from $4.50",
+                    "wedding_invitations",
+                    "",
+                    "A5, A6",
+                    "Names, date, and colors. Up to 3 design revisions.",
+                    "2 weeks",
+                    "in stock",
+                ),
+                (
+                    "Custom Wedding Gift Box",
+                    "Curated gift box for the couple, contents chosen by you.",
+                    "$35",
+                    "wedding_gifts",
+                    "",
+                    "",
+                    "Contents and wrapping. 5 box sizes.",
+                    "5 days",
+                    "in stock",
+                ),
+                (
+                    "Baby Shower Gift Bags",
+                    "Filled gift bags for baby shower guests.",
+                    "$12",
+                    "baby_gifts",
+                    "",
+                    "",
+                    "Colors and tag text.",
+                    "3 days",
+                    "out of stock (restock Friday)",
+                ),
+            ],
+        )
+    if conn.execute("SELECT COUNT(*) FROM kb_entries").fetchone()[0] == 0:
+        conn.executemany(
+            "INSERT INTO kb_entries (title, body, tags) VALUES (?, ?, ?)",
+            [
+                (
+                    "Shipping",
+                    "We ship across Lebanon, Jordan, and the UAE. Delivery is 2-5 business days after production.",
+                    "shipping,delivery",
+                ),
+                (
+                    "Customization",
+                    "Customization covers names, dates, and colors. Up to 3 design revisions are included. Changes after approval add 3 days.",
+                    "customization,revisions",
+                ),
+                (
+                    "Restock",
+                    "Out of stock items restock weekly on Fridays. We can hold your order until the item is back.",
+                    "restock,stock",
+                ),
+                (
+                    "Returns",
+                    "Unused, unopened items can be returned within 14 days of delivery.",
+                    "returns,refund",
+                ),
+            ],
+        )
     conn.commit()
     conn.close()
 
@@ -196,3 +304,155 @@ def get_transcript(conv_id):
     row = conn.execute("SELECT transcript FROM conversations WHERE id = ?", (conv_id,)).fetchone()
     conn.close()
     return json.loads(row["transcript"] if row and row["transcript"] else "[]")
+
+
+# ---------- Catalog (products) ----------
+
+def list_products():
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM products ORDER BY id").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_product(pid):
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM products WHERE id = ?", (pid,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def add_product(fields):
+    conn = get_conn()
+    cur = conn.execute(
+        "INSERT INTO products (name, description, price, category, images, variants, customization, lead_time, stock) "
+        "VALUES (:name, :description, :price, :category, :images, :variants, :customization, :lead_time, :stock)",
+        fields,
+    )
+    conn.commit()
+    pid = cur.lastrowid
+    conn.close()
+    return pid
+
+
+def update_product(pid, fields):
+    keys = ", ".join(f"{k} = :{k}" for k in fields)
+    conn = get_conn()
+    conn.execute(f"UPDATE products SET {keys} WHERE id = :id", {**fields, "id": pid})
+    conn.commit()
+    conn.close()
+
+
+def delete_product(pid):
+    conn = get_conn()
+    conn.execute("DELETE FROM products WHERE id = ?", (pid,))
+    conn.commit()
+    conn.close()
+
+
+_STOPWORDS = {
+    "the", "a", "an", "do", "does", "did", "you", "your", "is", "are", "was", "were",
+    "to", "of", "for", "can", "could", "would", "should", "i", "we", "me", "my",
+    "how", "what", "when", "where", "who", "why", "will", "and", "or", "have", "has",
+    "it", "its", "that", "this", "in", "on", "at", "with", "by", "from", "about",
+}
+
+
+def _search_terms(query):
+    words = re.findall(r"[a-zA-Z]+", (query or "").lower())
+    return [w for w in words if len(w) >= 3 and w not in _STOPWORDS]
+
+
+def search_catalog(query, limit=5):
+    """Word-based search over products. Returns matching product dicts."""
+    terms = _search_terms(query)
+    if not terms:
+        return []
+    conn = get_conn()
+    results = []
+    seen = set()
+    for t in terms:
+        q = f"%{t}%"
+        rows = conn.execute(
+            "SELECT * FROM products WHERE name LIKE ? OR description LIKE ? OR category LIKE ? "
+            "OR customization LIKE ?",
+            (q, q, q, q),
+        ).fetchall()
+        for r in rows:
+            d = dict(r)
+            if d["id"] not in seen:
+                seen.add(d["id"])
+                results.append(d)
+                if len(results) >= limit:
+                    conn.close()
+                    return results
+    conn.close()
+    return results
+
+
+# ---------- Knowledge base ----------
+
+def list_kb_entries():
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM kb_entries ORDER BY id").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_kb_entry(eid):
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM kb_entries WHERE id = ?", (eid,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def add_kb_entry(fields):
+    conn = get_conn()
+    cur = conn.execute(
+        "INSERT INTO kb_entries (title, body, tags) VALUES (:title, :body, :tags)", fields
+    )
+    conn.commit()
+    eid = cur.lastrowid
+    conn.close()
+    return eid
+
+
+def update_kb_entry(eid, fields):
+    keys = ", ".join(f"{k} = :{k}" for k in fields)
+    conn = get_conn()
+    conn.execute(f"UPDATE kb_entries SET {keys} WHERE id = :id", {**fields, "id": eid})
+    conn.commit()
+    conn.close()
+
+
+def delete_kb_entry(eid):
+    conn = get_conn()
+    conn.execute("DELETE FROM kb_entries WHERE id = ?", (eid,))
+    conn.commit()
+    conn.close()
+
+
+def lookup_policy(query, limit=5):
+    """Word-based search over the knowledge base. Returns matching entry dicts."""
+    terms = _search_terms(query)
+    if not terms:
+        return []
+    conn = get_conn()
+    results = []
+    seen = set()
+    for t in terms:
+        q = f"%{t}%"
+        rows = conn.execute(
+            "SELECT * FROM kb_entries WHERE title LIKE ? OR body LIKE ? OR tags LIKE ?",
+            (q, q, q),
+        ).fetchall()
+        for r in rows:
+            d = dict(r)
+            if d["id"] not in seen:
+                seen.add(d["id"])
+                results.append(d)
+                if len(results) >= limit:
+                    conn.close()
+                    return results
+    conn.close()
+    return results

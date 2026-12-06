@@ -1,13 +1,13 @@
 """The Nova Gifts conversation flow (state machine).
 
-Deterministic script, with Hermes used for classification and off-script
-judgment. Lead state lives in SQLite, not in the agent's memory.
+Deterministic script, with Hermes used for classification, off-script judgment,
+grounded answers, and product recommendations. Lead state lives in SQLite, not
+in the agent's memory.
 """
 import re
 
 from . import agent, db, email
 
-# Exact bot messages from the brief.
 MESSAGES = {
     "greeting": "Hi, thanks for reaching out to Nova Gifts! How can we help you?",
     "quantity": "What's the quantity you are looking for?",
@@ -22,6 +22,7 @@ NEED_COUNTRY_CODE_REPLY = (
     "Could you please include the country code with that number? "
     "For example +961, +971, or +962."
 )
+FALLBACK_REPLY = "Let me check with our team on that and get back to you."
 
 HANDOFF_KEYWORDS = ("agent", "human")
 
@@ -32,12 +33,12 @@ CATEGORY_LABELS = {
 }
 
 
-def _is_handoff(text: str) -> bool:
+def _is_handoff(text):
     t = text.lower()
     return any(k in t for k in HANDOFF_KEYWORDS)
 
 
-def _has_country_code(phone: str) -> bool:
+def _has_country_code(phone):
     p = phone.strip()
     digits = "".join(ch for ch in p if ch.isdigit())
     if p.startswith("+") or p.startswith("00"):
@@ -50,7 +51,7 @@ def _has_country_code(phone: str) -> bool:
 _PHONE_RE = re.compile(r"(?:\+|00)?\d[\d\s\-().]{6,}\d")
 
 
-def _extract_phone(text: str) -> str:
+def _extract_phone(text):
     m = _PHONE_RE.search(text)
     return m.group(0).strip() if m else text.strip()
 
@@ -61,7 +62,28 @@ def _mark_mql(lead_id):
     email.send_mql_email(lead)
 
 
-def handle_incoming(ig_user_id: str, text: str, name=None, handle=None):
+def _product_line(p):
+    name = p.get("name") or ""
+    price = p.get("price") or ""
+    lead = p.get("lead_time") or ""
+    bits = []
+    if price:
+        bits.append(f"We have {name} at {price}")
+    else:
+        bits.append(f"We have {name}")
+    if lead:
+        bits.append(f"It takes about {lead} to make")
+    return ". ".join(bits) + "."
+
+
+def _grounded_answer(question):
+    catalog_hits = db.search_catalog(question)
+    policy_hits = db.lookup_policy(question)
+    answer = agent.answer_question(question, catalog_hits, policy_hits)
+    return answer or FALLBACK_REPLY
+
+
+def handle_incoming(ig_user_id, text, name=None, handle=None):
     """Process one incoming DM. Returns the list of bot replies to send."""
     lead = db.get_lead_by_ig_user(ig_user_id)
     if lead is None:
@@ -83,7 +105,6 @@ def handle_incoming(ig_user_id: str, text: str, name=None, handle=None):
 
     db.append_message(conv["id"], "user", text)
 
-    # Handoff keyword is a fast deterministic check.
     if _is_handoff(text):
         db.set_flag(conv["id"], "handoff")
         db.halt_conversation(conv["id"])
@@ -113,6 +134,16 @@ def _handle_first_message(lead, conv, text):
     db.update_lead(lead["id"], category=category)
     if quantity:
         db.update_lead(lead["id"], quantity=str(quantity))
+
+    # Associate the matching product so the lead carries a photo reference.
+    hits = db.search_catalog(category, limit=1)
+    if hits:
+        p = hits[0]
+        photo = (p.get("images") or "").split(",")[0].strip()
+        db.update_lead(lead["id"], product=p["name"], photo=photo)
+        replies.append(_product_line(p))
+
+    if quantity:
         db.set_step(conv["id"], "budget")
         replies.append(MESSAGES["budget"])
     else:
@@ -123,6 +154,12 @@ def _handle_first_message(lead, conv, text):
 
 def _handle_step(lead, conv, text):
     step = conv["step"]
+
+    # A question is off-script by definition: answer it from our data.
+    if agent.is_question(text):
+        db.set_flag(conv["id"], "offscript")
+        return [_grounded_answer(text)]
+
     result = agent.analyze_reply(text, step)
     intent = result.get("intent", "answer")
 
@@ -133,8 +170,7 @@ def _handle_step(lead, conv, text):
 
     if intent == "offscript":
         db.set_flag(conv["id"], "offscript")
-        reply = result.get("offscript_reply") or "Thanks, we'll get back to you on that."
-        return [reply]  # stay on the current step, do not advance
+        return [_grounded_answer(text)]
 
     # intent == "answer"
     if step == "quantity":
@@ -145,7 +181,6 @@ def _handle_step(lead, conv, text):
     if step == "budget":
         db.update_lead(lead["id"], budget=text)
         if lead.get("phone"):
-            # Returning customer: never re-ask for the number.
             db.set_step(conv["id"], "done")
             _mark_mql(lead["id"])
             return [MESSAGES["done"]]
@@ -158,7 +193,6 @@ def _handle_step(lead, conv, text):
             db.set_step(conv["id"], "done")
             _mark_mql(lead["id"])
             return [MESSAGES["done"]]
-        # Missing country code: ask to confirm, stay on the number step.
         return [NEED_COUNTRY_CODE_REPLY]
 
     if step == "done":

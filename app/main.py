@@ -9,7 +9,7 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import config, db, flow, meta
+from . import agent, config, db, flow, meta
 
 app = FastAPI(title="Nova Gifts")
 app.add_middleware(
@@ -56,8 +56,9 @@ button, .btn {
 button:hover { background: #2c313a; }
 .btn-ghost { color: #475467; background: #fff; border-color: #d0d5dd; }
 .btn-ghost:hover { background: #f7f8fa; }
-input { width: 100%; padding: 9px 12px; font-size: 14px; border: 1px solid #d0d5dd; border-radius: 6px; margin-bottom: 12px; color: #171a1f; }
-input:focus { outline: none; border-color: #0b57d0; box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.12); }
+input, textarea { width: 100%; padding: 9px 12px; font-size: 14px; border: 1px solid #d0d5dd; border-radius: 6px; margin-bottom: 12px; color: #171a1f; font-family: inherit; }
+input:focus, textarea:focus { outline: none; border-color: #0b57d0; box-shadow: 0 0 0 3px rgba(11, 87, 208, 0.12); }
+textarea { min-height: 70px; resize: vertical; }
 label { display: block; font-size: 13px; font-weight: 550; margin-bottom: 4px; }
 .login-wrap { display: flex; align-items: center; justify-content: center; min-height: 100vh; background: #f7f8fa; }
 .login-card { background: #fff; border: 1px solid #e4e7ec; border-radius: 10px; padding: 32px; width: 340px; }
@@ -91,6 +92,41 @@ def _e(s):
     return _html.escape(str(s if s is not None else ""))
 
 
+def _nav():
+    return (
+        '<nav><a href="/leads">Leads</a>'
+        '<a href="/catalog">Catalog</a>'
+        '<a href="/knowledge">Knowledge</a>'
+        '<a href="/export">Export</a>'
+        '<a href="/logout">Log out</a></nav>'
+    )
+
+
+_PRODUCT_FIELDS = [
+    ("name", "Name", "input"),
+    ("description", "Description", "textarea"),
+    ("price", "Price", "input"),
+    ("category", "Category", "input"),
+    ("images", "Image URLs (comma separated)", "input"),
+    ("variants", "Variants (colors, sizes)", "input"),
+    ("customization", "Customization options and limits", "textarea"),
+    ("lead_time", "Lead time", "input"),
+    ("stock", "Stock status", "input"),
+]
+
+
+def _form_fields(fields, values):
+    out = []
+    for name, label, kind in fields:
+        val = values.get(name, "") if values else ""
+        out.append(f'<label>{label}</label>')
+        if kind == "textarea":
+            out.append(f'<textarea name="{name}">{_e(val)}</textarea>')
+        else:
+            out.append(f'<input name="{name}" value="{_e(val)}">')
+    return "".join(out)
+
+
 def _render_login(error=None):
     err = f'<div class="error">{_e(error)}</div>' if error else ""
     body = (
@@ -109,9 +145,8 @@ def _render_login(error=None):
 
 
 def _render_leads(leads):
-    nav = '<nav><a href="/export">Export CSV</a><a href="/logout">Log out</a></nav>'
     if not leads:
-        body = f'<div class="wrap"><header><h1>Leads</h1>{nav}</header><div class="panel"><div class="empty">No leads yet.</div></div></div>'
+        body = f'<div class="wrap"><header><h1>Leads</h1>{_nav()}</header><div class="panel"><div class="empty">No leads yet.</div></div></div>'
         return _page("Leads - Nova Gifts", body)
     rows = []
     for l in leads:
@@ -125,7 +160,7 @@ def _render_leads(leads):
             f'<td><span class="badge badge-{cls}">{_e(status)}</span></td></tr>'
         )
     body = (
-        f'<div class="wrap"><header><h1>Leads</h1>{nav}</header>'
+        f'<div class="wrap"><header><h1>Leads</h1>{_nav()}</header>'
         '<div class="panel"><table><thead><tr>'
         '<th>Name</th><th>Handle</th><th>Category</th><th>Quantity</th>'
         '<th>Budget</th><th>Phone</th><th>Date</th><th>Status</th>'
@@ -143,7 +178,7 @@ def _render_lead(lead, conversations):
         for k, key in [
             ("Name", "name"), ("Handle", "handle"), ("Category", "category"),
             ("Quantity", "quantity"), ("Budget", "budget"), ("Phone", "phone"),
-            ("Status", "status"),
+            ("Product", "product"), ("Status", "status"),
         ]
     )
     if lead.get("status") != "Sent to sales":
@@ -154,6 +189,15 @@ def _render_lead(lead, conversations):
         )
     else:
         action = '<span class="muted">Sent to sales</span>'
+
+    photo_html = ""
+    if lead.get("photo"):
+        photo_html = (
+            '<div class="panel" style="padding:16px;margin-bottom:16px;">'
+            '<div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.04em;color:#667085;margin-bottom:8px;">Product reference</div>'
+            f'<img src="{_e(lead["photo"])}" alt="Product reference" style="max-width:320px;border-radius:6px;border:1px solid #e4e7ec;">'
+            '</div>'
+        )
 
     convs_html = []
     for c in conversations:
@@ -178,9 +222,110 @@ def _render_lead(lead, conversations):
         f'<div class="wrap"><header><h1>{_e(title)}</h1>'
         '<nav><a href="/leads">Back to leads</a></nav></header>'
         f'<div class="grid">{fields}</div>'
+        f'{photo_html}'
         f'<div style="margin-bottom:24px;">{action}</div>'
         f'<h2 style="font-size:14px;font-weight:650;margin:0 0 12px;">Conversations</h2>'
         f'{"".join(convs_html)}</div>'
+    )
+    return _page(f"{title} - Nova Gifts", body)
+
+
+def _render_catalog(products):
+    if not products:
+        table = '<div class="panel"><div class="empty">No products yet.</div></div>'
+    else:
+        rows = []
+        for p in products:
+            rows.append(
+                f'<tr><td><a href="/catalog/{p["id"]}/edit">{_e(p.get("name"))}</a></td>'
+                f'<td>{_e(p.get("category"))}</td><td>{_e(p.get("price"))}</td>'
+                f'<td>{_e(p.get("lead_time"))}</td><td>{_e(p.get("stock"))}</td></tr>'
+            )
+        table = (
+            '<div class="panel"><table><thead><tr>'
+            '<th>Name</th><th>Category</th><th>Price</th><th>Lead time</th><th>Stock</th>'
+            '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
+        )
+    body = (
+        f'<div class="wrap"><header><h1>Catalog</h1>{_nav()}</header>'
+        f'<div style="margin-bottom:16px;"><a class="btn" href="/catalog/new">Add product</a></div>'
+        f'{table}</div>'
+    )
+    return _page("Catalog - Nova Gifts", body)
+
+
+def _render_catalog_form(product, error=None):
+    p = product or {}
+    err = f'<div class="error">{_e(error)}</div>' if error else ""
+    pid = p.get("id")
+    action = f'/catalog/{pid}/edit' if pid else '/catalog/new'
+    title = "Edit product" if pid else "Add product"
+    delete = ""
+    if pid:
+        delete = (
+            f'<form method="post" action="/catalog/{pid}/delete" '
+            'onsubmit="return confirm(\'Delete this product?\');" style="display:inline;">'
+            '<button type="submit" class="btn-ghost" style="color:#b42318;border-color:#f2b8b5;">Delete</button></form>'
+        )
+    body = (
+        f'<div class="wrap"><header><h1>{title}</h1>{_nav()}</header>'
+        f'<div class="panel" style="padding:24px;">{err}<form method="post" action="{action}">'
+        f'{_form_fields(_PRODUCT_FIELDS, p)}'
+        '<button type="submit">Save</button> '
+        '<a class="btn btn-ghost" href="/catalog">Cancel</a></form>'
+        f'<div style="margin-top:16px;">{delete}</div></div></div>'
+    )
+    return _page(f"{title} - Nova Gifts", body)
+
+
+def _render_knowledge(entries):
+    if not entries:
+        table = '<div class="panel"><div class="empty">No entries yet.</div></div>'
+    else:
+        rows = []
+        for e in entries:
+            rows.append(
+                f'<tr><td><a href="/knowledge/{e["id"]}/edit">{_e(e.get("title"))}</a></td>'
+                f'<td>{_e(e.get("tags"))}</td><td>{_e((e.get("body") or "")[:140])}</td></tr>'
+            )
+        table = (
+            '<div class="panel"><table><thead><tr>'
+            '<th>Title</th><th>Tags</th><th>Body</th>'
+            '</tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
+        )
+    body = (
+        f'<div class="wrap"><header><h1>Knowledge base</h1>{_nav()}</header>'
+        f'<div style="margin-bottom:16px;"><a class="btn" href="/knowledge/new">Add entry</a></div>'
+        f'{table}</div>'
+    )
+    return _page("Knowledge base - Nova Gifts", body)
+
+
+def _render_kb_form(entry, error=None):
+    e = entry or {}
+    err = f'<div class="error">{_e(error)}</div>' if error else ""
+    eid = e.get("id")
+    action = f'/knowledge/{eid}/edit' if eid else '/knowledge/new'
+    title = "Edit entry" if eid else "Add entry"
+    delete = ""
+    if eid:
+        delete = (
+            f'<form method="post" action="/knowledge/{eid}/delete" '
+            'onsubmit="return confirm(\'Delete this entry?\');" style="display:inline;">'
+            '<button type="submit" class="btn-ghost" style="color:#b42318;border-color:#f2b8b5;">Delete</button></form>'
+        )
+    body = (
+        f'<div class="wrap"><header><h1>{title}</h1>{_nav()}</header>'
+        f'<div class="panel" style="padding:24px;">{err}<form method="post" action="{action}">'
+        '<label>Title</label>'
+        f'<input name="title" value="{_e(e.get("title", ""))}">'
+        '<label>Body</label>'
+        f'<textarea name="body" style="min-height:140px;">{_e(e.get("body", ""))}</textarea>'
+        '<label>Tags (comma separated)</label>'
+        f'<input name="tags" value="{_e(e.get("tags", ""))}">'
+        '<button type="submit">Save</button> '
+        '<a class="btn btn-ghost" href="/knowledge">Cancel</a></form>'
+        f'<div style="margin-top:16px;">{delete}</div></div></div>'
     )
     return _page(f"{title} - Nova Gifts", body)
 
@@ -301,6 +446,160 @@ def lead_status(request: Request, lead_id: int, status: str = Form(...)):
     return RedirectResponse(f"/leads/{lead_id}", status_code=303)
 
 
+@app.get("/catalog", response_class=HTMLResponse)
+def catalog_list(request: Request):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    return HTMLResponse(_render_catalog(db.list_products()))
+
+
+@app.get("/catalog/new", response_class=HTMLResponse)
+def catalog_new(request: Request):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    return HTMLResponse(_render_catalog_form(None))
+
+
+@app.post("/catalog/new")
+def catalog_create(
+    request: Request,
+    name: str = Form(...),
+    description: str = Form(""),
+    price: str = Form(""),
+    category: str = Form(""),
+    images: str = Form(""),
+    variants: str = Form(""),
+    customization: str = Form(""),
+    lead_time: str = Form(""),
+    stock: str = Form(""),
+):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    fields = {
+        "name": name, "description": description, "price": price,
+        "category": category, "images": images, "variants": variants,
+        "customization": customization, "lead_time": lead_time, "stock": stock,
+    }
+    mod = agent.moderate_entry(" ".join(str(v) for v in fields.values()))
+    if not mod["ok"]:
+        return HTMLResponse(_render_catalog_form(fields, error=mod["reason"]), status_code=400)
+    db.add_product(fields)
+    return RedirectResponse("/catalog", status_code=303)
+
+
+@app.get("/catalog/{pid}/edit", response_class=HTMLResponse)
+def catalog_edit(request: Request, pid: int):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    product = db.get_product(pid)
+    if not product:
+        raise HTTPException(404, "not found")
+    return HTMLResponse(_render_catalog_form(product))
+
+
+@app.post("/catalog/{pid}/edit")
+def catalog_update(
+    request: Request,
+    pid: int,
+    name: str = Form(...),
+    description: str = Form(""),
+    price: str = Form(""),
+    category: str = Form(""),
+    images: str = Form(""),
+    variants: str = Form(""),
+    customization: str = Form(""),
+    lead_time: str = Form(""),
+    stock: str = Form(""),
+):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    fields = {
+        "name": name, "description": description, "price": price,
+        "category": category, "images": images, "variants": variants,
+        "customization": customization, "lead_time": lead_time, "stock": stock,
+    }
+    mod = agent.moderate_entry(" ".join(str(v) for v in fields.values()))
+    if not mod["ok"]:
+        return HTMLResponse(_render_catalog_form({**fields, "id": pid}, error=mod["reason"]), status_code=400)
+    db.update_product(pid, fields)
+    return RedirectResponse("/catalog", status_code=303)
+
+
+@app.post("/catalog/{pid}/delete")
+def catalog_delete(request: Request, pid: int):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    db.delete_product(pid)
+    return RedirectResponse("/catalog", status_code=303)
+
+
+@app.get("/knowledge", response_class=HTMLResponse)
+def knowledge_list(request: Request):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    return HTMLResponse(_render_knowledge(db.list_kb_entries()))
+
+
+@app.get("/knowledge/new", response_class=HTMLResponse)
+def knowledge_new(request: Request):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    return HTMLResponse(_render_kb_form(None))
+
+
+@app.post("/knowledge/new")
+def knowledge_create(
+    request: Request,
+    title: str = Form(...),
+    body: str = Form(""),
+    tags: str = Form(""),
+):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    fields = {"title": title, "body": body, "tags": tags}
+    mod = agent.moderate_entry(" ".join(str(v) for v in fields.values()))
+    if not mod["ok"]:
+        return HTMLResponse(_render_kb_form(fields, error=mod["reason"]), status_code=400)
+    db.add_kb_entry(fields)
+    return RedirectResponse("/knowledge", status_code=303)
+
+
+@app.get("/knowledge/{eid}/edit", response_class=HTMLResponse)
+def knowledge_edit(request: Request, eid: int):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    entry = db.get_kb_entry(eid)
+    if not entry:
+        raise HTTPException(404, "not found")
+    return HTMLResponse(_render_kb_form(entry))
+
+
+@app.post("/knowledge/{eid}/edit")
+def knowledge_update(
+    request: Request,
+    eid: int,
+    title: str = Form(...),
+    body: str = Form(""),
+    tags: str = Form(""),
+):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    fields = {"title": title, "body": body, "tags": tags}
+    mod = agent.moderate_entry(" ".join(str(v) for v in fields.values()))
+    if not mod["ok"]:
+        return HTMLResponse(_render_kb_form({**fields, "id": eid}, error=mod["reason"]), status_code=400)
+    db.update_kb_entry(eid, fields)
+    return RedirectResponse("/knowledge", status_code=303)
+
+
+@app.post("/knowledge/{eid}/delete")
+def knowledge_delete(request: Request, eid: int):
+    if not _logged_in(request):
+        return RedirectResponse("/login", status_code=303)
+    db.delete_kb_entry(eid)
+    return RedirectResponse("/knowledge", status_code=303)
+
+
 @app.get("/export")
 def export_csv(request: Request):
     if not _logged_in(request):
@@ -308,7 +607,7 @@ def export_csv(request: Request):
     leads = db.list_leads()
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(["Name", "Handle", "Category", "Quantity", "Budget", "Phone", "Date", "Status"])
+    writer.writerow(["Name", "Handle", "Category", "Quantity", "Budget", "Phone", "Product", "Date", "Status"])
     for l in leads:
         writer.writerow(
             [
@@ -318,6 +617,7 @@ def export_csv(request: Request):
                 l.get("quantity") or "",
                 l.get("budget") or "",
                 l.get("phone") or "",
+                l.get("product") or "",
                 l.get("created_at") or "",
                 l.get("status") or "",
             ]
