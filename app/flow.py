@@ -9,20 +9,20 @@ import re
 from . import agent, db, email
 
 MESSAGES = {
-    "greeting": "Hi, thanks for reaching out to Nova Gifts! How can we help you?",
-    "quantity": "What's the quantity you are looking for?",
-    "budget": "Do you have an approximate budget in mind?",
-    "number": "What's the best number to reach you on? Please include the country code.",
-    "done": "Thank you. Someone from our team will contact you shortly.",
+    "greeting": "Hey, thanks for the message. What are you looking for?",
+    "quantity": "How many do you need?",
+    "budget": "Do you have a budget in mind?",
+    "number": "What's a good number to reach you on? Please add the country code.",
+    "done": "Thanks, someone from the team will be in touch soon.",
 }
 
-HANDOFF_REPLY = "Thanks, someone from our team will take it from here."
-NO_CATEGORY_REPLY = "Thanks for your message. Our team will get back to you shortly."
-NEED_COUNTRY_CODE_REPLY = (
-    "Could you please include the country code with that number? "
-    "For example +961, +971, or +962."
+HANDOFF_REPLY = "Thanks, one of us will take it from here."
+CLARIFY_REPLY = (
+    "What did you have in mind? We mostly do wedding and baby gifts, but tell me "
+    "more and we'll see what we can do."
 )
-FALLBACK_REPLY = "Let me check with our team on that and get back to you."
+NEED_COUNTRY_CODE_REPLY = "Can you add the country code please? Like +961 or +971."
+FALLBACK_REPLY = "Let me check with the team and get back to you."
 
 HANDOFF_KEYWORDS = ("agent", "human")
 
@@ -72,8 +72,8 @@ def _product_line(p):
     else:
         bits.append(f"We have {name}")
     if lead:
-        bits.append(f"It takes about {lead} to make")
-    return ". ".join(bits) + "."
+        bits.append(f"takes about {lead}")
+    return ", ".join(bits) + "."
 
 
 def _grounded_answer(question):
@@ -81,6 +81,27 @@ def _grounded_answer(question):
     policy_hits = db.lookup_policy(question)
     answer = agent.answer_question(question, catalog_hits, policy_hits)
     return answer or FALLBACK_REPLY
+
+
+def _handle_recognized(lead, conv, category, quantity, greeting=False):
+    """Record a recognized category, associate a product, and continue."""
+    replies = [MESSAGES["greeting"]] if greeting else []
+    db.update_lead(lead["id"], category=category)
+    if quantity:
+        db.update_lead(lead["id"], quantity=str(quantity))
+    hits = db.search_catalog(category, limit=1)
+    if hits:
+        p = hits[0]
+        photo = (p.get("images") or "").split(",")[0].strip()
+        db.update_lead(lead["id"], product=p["name"], photo=photo)
+        replies.append(_product_line(p))
+    if quantity:
+        db.set_step(conv["id"], "budget")
+        replies.append(MESSAGES["budget"])
+    else:
+        db.set_step(conv["id"], "quantity")
+        replies.append(MESSAGES["quantity"])
+    return replies
 
 
 def handle_incoming(ig_user_id, text, name=None, handle=None):
@@ -120,40 +141,33 @@ def handle_incoming(ig_user_id, text, name=None, handle=None):
 
 
 def _handle_first_message(lead, conv, text):
-    replies = [MESSAGES["greeting"]]
     result = agent.analyze_first_message(text)
     category = result.get("category")
     quantity = result.get("quantity")
 
     if not category:
+        # No recognized category: acknowledge and ask what they have in mind,
+        # and keep the conversation alive instead of dead-ending.
         db.set_flag(conv["id"], "no_category_match")
-        db.halt_conversation(conv["id"])
-        replies.append(NO_CATEGORY_REPLY)
-        return replies
+        db.set_step(conv["id"], "clarify")
+        reply = agent.compose_clarification(text) or CLARIFY_REPLY
+        return [reply]
 
-    db.update_lead(lead["id"], category=category)
-    if quantity:
-        db.update_lead(lead["id"], quantity=str(quantity))
-
-    # Associate the matching product so the lead carries a photo reference.
-    hits = db.search_catalog(category, limit=1)
-    if hits:
-        p = hits[0]
-        photo = (p.get("images") or "").split(",")[0].strip()
-        db.update_lead(lead["id"], product=p["name"], photo=photo)
-        replies.append(_product_line(p))
-
-    if quantity:
-        db.set_step(conv["id"], "budget")
-        replies.append(MESSAGES["budget"])
-    else:
-        db.set_step(conv["id"], "quantity")
-        replies.append(MESSAGES["quantity"])
-    return replies
+    return _handle_recognized(lead, conv, category, quantity, greeting=True)
 
 
 def _handle_step(lead, conv, text):
     step = conv["step"]
+
+    if step == "clarify":
+        # The customer clarified their request. Try to classify again.
+        result = agent.analyze_first_message(text)
+        category = result.get("category")
+        if not category:
+            db.halt_conversation(conv["id"])
+            return [FALLBACK_REPLY]
+        quantity = result.get("quantity")
+        return _handle_recognized(lead, conv, category, quantity)
 
     # A question is off-script by definition: answer it from our data.
     if agent.is_question(text):
